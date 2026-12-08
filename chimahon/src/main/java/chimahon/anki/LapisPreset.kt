@@ -1,5 +1,7 @@
 package chimahon.anki
 
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.json.JSONObject
 
 object LapisPreset {
@@ -39,7 +41,7 @@ object LapisPreset {
         "ExpressionAudio" to "{${Marker.AUDIO}}",
         "SelectionText" to "{${Marker.POPUP_SELECTION_TEXT}}",
         "MainDefinition" to "{${Marker.SELECTED_GLOSSARY}}",
-        "Sentence" to "{${Marker.SENTENCE}}",
+        "Sentence" to "{${Marker.SENTENCE_BOLD}}",
         "SentenceFurigana" to "{${Marker.SENTENCE_FURIGANA}}",
         "SentenceAudio" to "{${Marker.SENTENCE_AUDIO}}",
         "Picture" to "{${Marker.SCREENSHOT}}",
@@ -53,7 +55,7 @@ object LapisPreset {
     )
 
     val defaultFieldMapJson: String
-        get() = JSONObject(defaultFieldMap).toString()
+        get() = Json.encodeToString(defaultFieldMap)
 
     fun isBlankFieldMap(fieldMapJson: String): Boolean =
         fieldMapJson.isBlank() || fieldMapJson.trim() == "{}"

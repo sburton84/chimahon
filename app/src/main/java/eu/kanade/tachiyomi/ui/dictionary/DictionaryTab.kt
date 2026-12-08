@@ -265,6 +265,7 @@ data object DictionaryTab : Tab {
         val showPitchText by dictionaryPreferences.showPitchText().collectAsState()
         val groupTerms by dictionaryPreferences.groupTerms().collectAsState()
         val compactGlossary by dictionaryPreferences.compactGlossary().collectAsState()
+        val compactTags by dictionaryPreferences.compactTags().collectAsState()
         val recursiveNavMode by dictionaryPreferences.recursiveLookupMode().collectAsState()
     val eInkMode by dictionaryPreferences.eInkMode().collectAsState()
         val popupFontSizePref by dictionaryPreferences.fontSize().collectAsState()
@@ -272,6 +273,10 @@ data object DictionaryTab : Tab {
         val wordAudioEnabled by dictionaryPreferences.wordAudioEnabled().collectAsState()
         val autoKanaConversion by dictionaryPreferences.autoKanaConversion().collectAsState()
         val groupPitches by dictionaryPreferences.groupPitches().collectAsState()
+        val paginatedScrolling by dictionaryPreferences.paginatedScrolling().collectAsState()
+        val paginatedScrollStepSize by dictionaryPreferences.paginatedScrollStepSize().collectAsState()
+        val scrollBehavior by dictionaryPreferences.scrollBehavior().collectAsState()
+        val showNavigationButtons by dictionaryPreferences.showNavigationButtons().collectAsState()
         // ── Lookup history stack ──────────────────────────────────────────────
         val lookupStack = remember { mutableStateListOf<TabLookupFrame>() }
         var activeTabIndex by remember { mutableIntStateOf(0) }
@@ -281,6 +286,7 @@ data object DictionaryTab : Tab {
         val styles: List<DictionaryStyle> = currentFrame?.styles ?: emptyList()
         val mediaDataUris: Map<String, String> = currentFrame?.mediaDataUris ?: emptyMap()
         val existingExpressions: Set<String> = currentFrame?.existingExpressions ?: emptySet()
+        var pendingAnkiExpressions by remember { mutableStateOf(emptySet<String>()) }
         val entryJsons: List<String>? = currentFrame?.entryJsons
 
         fun buildTabs(): List<TabInfo> = lookupStack.mapIndexed { i, frame ->
@@ -467,70 +473,79 @@ data object DictionaryTab : Tab {
                 if (result != null) {
                     val frameIndex = activeTabIndex
                     val expression = result.term.expression
-                    scope.launch {
-                        if (forceOpen) {
-                            val cachedNoteId = lookupStack.getOrNull(frameIndex)?.existingCardIds?.get(expression)
-                            val noteIds = AnkiCardCreator.findExistingCardIds(
-                                context = context,
-                                expression = expression,
-                                deckName = ankiDeck,
-                                dupScope = ankiDupScope,
-                            ).ifEmpty { listOfNotNull(cachedNoteId) }
-                            if (noteIds.isEmpty()) return@launch
-                            val noteId = noteIds.first()
-                            val frame = lookupStack.getOrNull(frameIndex)
-                            if (frame?.results?.getOrNull(resultIndex)?.term?.expression == expression) {
-                                lookupStack[frameIndex] = frame.copy(
-                                    existingExpressions = frame.existingExpressions + expression,
-                                    existingCardIds = frame.existingCardIds + (expression to noteId),
-                                )
-                            }
-                            AnkiDroidBridge(context).guiBrowseNotes(noteIds)
-                            return@launch
-                        }
+                    if (expression !in pendingAnkiExpressions) {
+                        pendingAnkiExpressions = pendingAnkiExpressions + expression
+                        scope.launch {
+                            try {
+                                if (forceOpen) {
+                                    val cachedNoteId = lookupStack.getOrNull(frameIndex)?.existingCardIds?.get(expression)
+                                    val noteIds = AnkiCardCreator.findExistingCardIds(
+                                        context = context,
+                                        expression = expression,
+                                        deckName = ankiDeck,
+                                        dupScope = ankiDupScope,
+                                    ).ifEmpty { listOfNotNull(cachedNoteId) }
+                                    if (noteIds.isEmpty()) return@launch
+                                    val noteId = noteIds.first()
+                                    val frame = lookupStack.getOrNull(frameIndex)
+                                    if (frame?.results?.getOrNull(resultIndex)?.term?.expression == expression) {
+                                        lookupStack[frameIndex] = frame.copy(
+                                            existingExpressions = frame.existingExpressions + expression,
+                                            existingCardIds = frame.existingCardIds + (expression to noteId),
+                                        )
+                                    }
+                                    AnkiDroidBridge(context).guiBrowseNotes(noteIds)
+                                    return@launch
+                                }
 
-                        val ankiResult = AnkiCardCreator.addToAnki(
-                            context = context,
-                            result = result,
-                            deck = ankiDeck,
-                            model = ankiModel,
-                            fieldMapJson = ankiFieldMap,
-                            tags = ankiTags,
-                            dupCheck = ankiDupCheck,
-                            dupScope = ankiDupScope,
-                            dupAction = ankiDupAction,
-                            glossaryIndex = glossaryIndex,
-                            popupSelection = popupSelection,
-                            selectedDict = selectedDict,
-                            styles = styles,
-                            forceOpen = forceOpen,
-                            type = "novel",
-                            syncOnCreate = ankiSyncOnCreate,
-                            profileId = activeProfile.id,
-                        )
-                        if (ankiResult is AnkiResult.Success || ankiResult is AnkiResult.CardExists || ankiResult is AnkiResult.OpenCard) {
-                            val frame = lookupStack.getOrNull(frameIndex)
-                            if (frame?.results?.getOrNull(resultIndex)?.term?.expression == expression) {
-                                val newExisting = frame.existingExpressions + expression
-                                lookupStack[frameIndex] = frame.copy(
-                                    existingExpressions = newExisting,
-                                    existingCardIds = cacheAnkiResultNoteId(
-                                        frame.existingCardIds,
-                                        expression,
-                                        ankiResult,
-                                    ),
+                                val ankiResult = AnkiCardCreator.addToAnki(
+                                    context = context,
+                                    result = result,
+                                    deck = ankiDeck,
+                                    model = ankiModel,
+                                    fieldMapJson = ankiFieldMap,
+                                    tags = ankiTags,
+                                    dupCheck = ankiDupCheck,
+                                    dupScope = ankiDupScope,
+                                    dupAction = ankiDupAction,
+                                    glossaryIndex = glossaryIndex,
+                                    popupSelection = popupSelection,
+                                    selectedDict = selectedDict,
+                                    styles = styles,
+                                    forceOpen = forceOpen,
+                                    type = "novel",
+                                    syncOnCreate = ankiSyncOnCreate,
+                                    profileId = activeProfile.id,
+                                    dictionaryOrder = activeProfile.dictionaryOrder,
+                                    dictionaryCategories = activeProfile.dictionaryCategoryMap(),
                                 )
+                                if (ankiResult is AnkiResult.Success || ankiResult is AnkiResult.CardExists || ankiResult is AnkiResult.OpenCard) {
+                                    val frame = lookupStack.getOrNull(frameIndex)
+                                    if (frame?.results?.getOrNull(resultIndex)?.term?.expression == expression) {
+                                        val newExisting = frame.existingExpressions + expression
+                                        lookupStack[frameIndex] = frame.copy(
+                                            existingExpressions = newExisting,
+                                            existingCardIds = cacheAnkiResultNoteId(
+                                                frame.existingCardIds,
+                                                expression,
+                                                ankiResult,
+                                            ),
+                                        )
+                                    }
+                                }
+                                when (ankiResult) {
+                                    is AnkiResult.Success -> context.toast(MR.strings.anki_card_added)
+                                    is AnkiResult.CardExists -> context.toast(MR.strings.anki_card_exists)
+                                    is AnkiResult.OpenCard -> AnkiDroidBridge(context).guiBrowseNotes(ankiResult.noteIds)
+                                    is AnkiResult.PermissionDenied -> context.toast(MR.strings.pref_anki_permission_denied)
+                                    is AnkiResult.Error -> context.toast(
+                                        context.stringResource(MR.strings.anki_card_error, ankiResult.message),
+                                    )
+                                    is AnkiResult.NotConfigured -> context.toast(MR.strings.anki_not_configured)
+                                }
+                            } finally {
+                                pendingAnkiExpressions = pendingAnkiExpressions - expression
                             }
-                        }
-                        when (ankiResult) {
-                            is AnkiResult.Success -> context.toast(MR.strings.anki_card_added)
-                            is AnkiResult.CardExists -> context.toast(MR.strings.anki_card_exists)
-                            is AnkiResult.OpenCard -> AnkiDroidBridge(context).guiBrowseNotes(ankiResult.noteIds)
-                            is AnkiResult.PermissionDenied -> context.toast(MR.strings.pref_anki_permission_denied)
-                            is AnkiResult.Error -> context.toast(
-                                context.stringResource(MR.strings.anki_card_error, ankiResult.message),
-                            )
-                            is AnkiResult.NotConfigured -> context.toast(MR.strings.anki_not_configured)
                         }
                     }
                 }
@@ -784,6 +799,7 @@ data object DictionaryTab : Tab {
                         showPitchText = showPitchText,
                         activeProfile = activeProfile,
                         existingExpressions = existingExpressions,
+                        pendingAnkiExpressions = pendingAnkiExpressions,
                         entryJsons = entryJsons,
                         customCss = customCss,
                         eInkMode = eInkMode,
@@ -791,6 +807,12 @@ data object DictionaryTab : Tab {
                         tabs = buildTabs().map { GlossTab(it.label, it.active) },
                         wordAudioEnabled = wordAudioEnabled,
                         groupPitches = groupPitches,
+                        compactGlossary = compactGlossary,
+                        compactTags = compactTags,
+                        paginatedScrolling = paginatedScrolling,
+                        paginatedScrollStep = paginatedScrollStepSize,
+                        scrollBehavior = scrollBehavior,
+                        showNavigationButtons = showNavigationButtons,
                         onAnkiLookup = onAnkiLookup,
                         onRecursiveLookup = stableRecursiveLookup,
                         onTabSelect = stableTabSelect,

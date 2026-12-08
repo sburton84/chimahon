@@ -67,6 +67,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalConfiguration
 import chimahon.MediaInfo
+import eu.kanade.tachiyomi.ui.dictionary.OcrSelectionPanel
+import eu.kanade.tachiyomi.ui.dictionary.OcrSelectionPanelState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -96,6 +98,7 @@ import eu.kanade.domain.manga.model.readingMode
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.presentation.reader.ChapterListDialog
 import eu.kanade.presentation.reader.DisplayRefreshHost
+import eu.kanade.presentation.reader.OcrSearchDialog
 import eu.kanade.presentation.reader.OrientationSelectDialog
 import eu.kanade.presentation.reader.OcrRegionSelector
 import eu.kanade.presentation.reader.ReaderContentOverlay
@@ -107,6 +110,7 @@ import eu.kanade.presentation.reader.appbars.ReaderAppBars
 import eu.kanade.presentation.reader.settings.ReaderSettingsDialog
 import eu.kanade.presentation.theme.TachiyomiTheme
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.coil.TachiyomiImageDecoder
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.ReaderData
@@ -195,6 +199,7 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.time.Duration.Companion.seconds
 import androidx.compose.ui.graphics.Color as ComposeColor
 
@@ -250,6 +255,8 @@ class ReaderActivity : BaseActivity() {
 
     private var ocrPopupState by mutableStateOf<OcrPopupState?>(null)
     private var ocrPopupVisible by mutableStateOf(false)
+    /** Entry navigator published by the native dictionary popup, for volume-key parity. */
+    private var ocrNativeNavigate: ((Int) -> Unit)? = null
     private var ocrSelectionPanelState by mutableStateOf<OcrSelectionPanelState?>(null)
     private var ocrRegionSelecting by mutableStateOf(false)
     private var ocrRegionScanning by mutableStateOf(false)
@@ -295,6 +302,45 @@ class ReaderActivity : BaseActivity() {
         }
     }
 
+    private var pendingMokuroExport: Pair<String, String>? = null
+    private val createMokuroDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val payload = pendingMokuroExport
+        pendingMokuroExport = null
+        if (uri == null || payload == null) return@registerForActivityResult
+        val (fileName, content) = payload
+        lifecycleScope.launchIO {
+            val ok = runCatching {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("Cannot open destination")
+            }.isSuccess
+            withUIContext {
+                if (ok) {
+                    toast(stringResource(MR.strings.export_mokuro_success, fileName))
+                } else {
+                    toast(MR.strings.unknown_error)
+                }
+            }
+        }
+    }
+
+    private fun exportCurrentChapterMokuro() {
+        lifecycleScope.launchIO {
+            val exported = viewModel.exportCurrentChapterMokuro()
+            withUIContext {
+                if (exported == null) {
+                    toast(MR.strings.export_mokuro_empty)
+                } else {
+                    pendingMokuroExport = exported
+                    createMokuroDocumentLauncher.launch(exported.first)
+                }
+            }
+        }
+    }
+
     data class OcrPopupState(
         val lookupString: String,
         val fullText: String,
@@ -309,14 +355,6 @@ class ReaderActivity : BaseActivity() {
         val mediaInfo: chimahon.MediaInfo? = null,
         val sourcePage: ReaderPage? = null,
         val deferredLookup: kotlinx.coroutines.Deferred<chimahon.DictionaryRepository.LookupResult2>? = null,
-    )
-
-    private data class OcrSelectionPanelState(
-        val text: String,
-        val anchorX: Float,
-        val anchorY: Float,
-        val anchorWidth: Float,
-        val anchorHeight: Float,
     )
 
     var isScrollingThroughPages = false
@@ -540,6 +578,7 @@ class ReaderActivity : BaseActivity() {
                     OcrSelectionPanel(
                         state = selectionState,
                         onDismiss = ::dismissOcrSelectionPanel,
+                        isScreenCoordinates = true,
                     )
                 }
                 if (ocrRegionSelecting) {
@@ -692,6 +731,19 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
 
+                ReaderViewModel.Dialog.OcrSearch -> {
+                    OcrSearchDialog(
+                        onDismissRequest = onDismissRequest,
+                        totalPages = state.totalPages.coerceAtLeast(0),
+                        loadPages = viewModel::loadCurrentChapterOcrSearchPages,
+                        onSelectPage = { pageIndex ->
+                            onDismissRequest()
+                            viewModel.showMenus(false)
+                            moveToPageIndex(pageIndex)
+                        },
+                    )
+                }
+
                 ReaderViewModel.Dialog.AutoScrollHelp -> AlertDialog(
                     onDismissRequest = onDismissRequest,
                     confirmButton = {
@@ -799,6 +851,19 @@ class ReaderActivity : BaseActivity() {
                         bitmap
                     }
                 },
+                onRequestCover = {
+                    withContext(Dispatchers.IO) {
+                        val m = viewModel.state.value.manga ?: return@withContext null
+                        val coverCache = Injekt.get<CoverCache>()
+                        val customFile = coverCache.getCustomCoverFile(m.id).takeIf { it.isFile }
+                        val cacheFile = customFile
+                            ?: coverCache.getCoverFile(m.thumbnailUrl)?.takeIf { it.isFile }
+                        cacheFile?.let { runCatching { it.readBytes() }.getOrNull() }
+                            ?: m.thumbnailUrl?.removePrefix("file://")?.let { path ->
+                                File(path).takeIf { it.isFile }?.let { f -> runCatching { f.readBytes() }.getOrNull() }
+                            }
+                    }
+                },
                 onCropTriggered = { noteId, glossaryIndex ->
                     pendingNoteId = noteId
                     pendingGlossaryIndex = glossaryIndex
@@ -806,6 +871,7 @@ class ReaderActivity : BaseActivity() {
                 },
                 initialLookupDeferred = if (ocrPopupVisible) popupState?.deferredLookup else null,
                 usePopup = false,
+                onNativeNavigateReady = { ocrNativeNavigate = it },
                 activeProfile = popupState?.activeProfile ?: defaultProfile,
                 onTermMatched = { charCount, _ ->
                     val viewer = viewModel.state.value.viewer
@@ -980,108 +1046,6 @@ class ReaderActivity : BaseActivity() {
                         runOnUiThread { ocrPopupVisible = false }
                     }
                 }
-            }
-        }
-    }
-
-    @Composable
-    private fun BoxScope.OcrSelectionPanel(
-        state: OcrSelectionPanelState,
-        onDismiss: () -> Unit,
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(10f),
-        ) {
-            val density = LocalDensity.current
-            val rootView = LocalView.current
-            val rootLocation = remember { IntArray(2) }
-            rootView.getLocationOnScreen(rootLocation)
-
-            val margin = 16.dp
-            val availableWidth = (maxWidth - 32.dp).coerceAtLeast(1.dp)
-            val panelWidth = minOf(availableWidth, 360.dp)
-            val availableHeight = (maxHeight - 32.dp).coerceAtLeast(1.dp)
-            val panelMaxHeight = minOf(availableHeight, 280.dp)
-
-            val anchorCenterX = with(density) {
-                (state.anchorX + state.anchorWidth / 2f - rootLocation[0]).toDp()
-            }
-            val anchorTop = with(density) {
-                (state.anchorY - rootLocation[1]).toDp()
-            }
-            val anchorHeight = with(density) {
-                state.anchorHeight.toDp()
-            }
-
-            val xUpperBound = (maxWidth - panelWidth - margin).let {
-                if (it > margin) it else margin
-            }
-            val requestedX = anchorCenterX - panelWidth / 2
-            val panelX = requestedX.coerceIn(margin, xUpperBound)
-
-            val belowY = anchorTop + anchorHeight + 8.dp
-            val aboveY = anchorTop - panelMaxHeight - 8.dp
-            val fitsBelow = belowY + panelMaxHeight + margin <= maxHeight
-            val requestedY = if (fitsBelow) belowY else aboveY
-            val yUpperBound = (maxHeight - panelMaxHeight - margin).let {
-                if (it > margin) it else margin
-            }
-            val panelY = requestedY.coerceIn(margin, yUpperBound)
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    ),
-            )
-
-            val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
-            val highlightColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f).toArgb()
-            val textPaddingPx = with(density) { 14.dp.toPx().toInt() }
-
-            Surface(
-                modifier = Modifier
-                    .offset(x = panelX, y = panelY)
-                    .width(panelWidth)
-                    .heightIn(max = panelMaxHeight),
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                shadowElevation = 8.dp,
-            ) {
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = panelMaxHeight),
-                    factory = { context ->
-                        TextView(context).apply {
-                            setTextIsSelectable(true)
-                            textSize = 18f
-                            setLineSpacing(0f, 1.12f)
-                            setPadding(textPaddingPx, textPaddingPx, textPaddingPx, textPaddingPx)
-                            setBackgroundColor(Color.TRANSPARENT)
-                            isFocusable = true
-                            isFocusableInTouchMode = true
-                        }
-                    },
-                    update = { textView ->
-                        if (textView.text.toString() != state.text) {
-                            textView.text = state.text
-                        }
-                        textView.setTextColor(textColor)
-                        textView.highlightColor = highlightColor
-                        textView.post {
-                            if (!textView.hasFocus()) {
-                                textView.requestFocus()
-                            }
-                        }
-                    },
-                )
             }
         }
     }
@@ -1392,16 +1356,25 @@ class ReaderActivity : BaseActivity() {
         if (ocrPopupVisible) {
             ocrPopupState?.let {
                 if (event.action == KeyEvent.ACTION_DOWN &&
-                    Injekt.get<DictionaryPreferences>().volumeKeyNavigation().get() &&
-                    Injekt.get<DictionaryPreferences>().renderer().get() == DictionaryPreferences.RENDERER_WEBVIEW
+                    Injekt.get<DictionaryPreferences>().volumeKeyNavigation().get()
                 ) {
+                    val webViewRenderer = Injekt.get<DictionaryPreferences>().renderer().get() ==
+                        DictionaryPreferences.RENDERER_WEBVIEW
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_VOLUME_UP -> {
-                            ocrWebView?.evaluateJavascript("window.DictionaryRenderer?.navigate(-1);", null)
+                            if (webViewRenderer) {
+                                ocrWebView?.evaluateJavascript("window.DictionaryRenderer?.navigate(-1);", null)
+                            } else {
+                                ocrNativeNavigate?.invoke(-1)
+                            }
                             return true
                         }
                         KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                            ocrWebView?.evaluateJavascript("window.DictionaryRenderer?.navigate(1);", null)
+                            if (webViewRenderer) {
+                                ocrWebView?.evaluateJavascript("window.DictionaryRenderer?.navigate(1);", null)
+                            } else {
+                                ocrNativeNavigate?.invoke(1)
+                            }
                             return true
                         }
                     }
@@ -1604,6 +1577,8 @@ class ReaderActivity : BaseActivity() {
             mokuroAvailable = viewModel.isMokuroAvailable(),
             onToggleOcr = ::toggleOcrFromReader,
             onSelectOcrSource = ::selectOcrSourceFromReader,
+            onSearchOcr = viewModel::openOcrSearchDialog,
+            onExportMokuro = ::exportCurrentChapterMokuro.takeIf { state.currentChapter != null },
             onClickSettings = viewModel::openSettingsDialog,
             onClickMangaStats = viewModel::openMangaStatsSheet,
             // SY -->

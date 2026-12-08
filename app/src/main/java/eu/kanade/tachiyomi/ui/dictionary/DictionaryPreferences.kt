@@ -5,11 +5,7 @@ import chimahon.anki.AnkiProfile
 import chimahon.anki.AnkiProfileStore
 import chimahon.audio.WordAudioPreferences
 import chimahon.dictionary.ko.KoreanParserMode
-import android.os.Build
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import chimahon.ocr.history.SCREEN_OCR_HISTORY_DEFAULT_LIMIT
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
@@ -23,6 +19,8 @@ class DictionaryPreferences(
     fun popupHeight() = preferenceStore.getInt("pref_dictionary_popup_height", 360)
 
     fun popupMode() = preferenceStore.getString("pref_dictionary_popup_mode", "floating")
+    fun popupAvoidCoveringText() = preferenceStore.getBoolean("pref_dictionary_popup_avoid_covering", true)
+    fun popupGap() = preferenceStore.getInt("pref_dictionary_popup_gap", 8)
     fun fontSize() = preferenceStore.getInt("pref_dictionary_font_size", 16)
     fun fontFamily() = preferenceStore.getString("pref_dictionary_font_family", "")
 
@@ -51,6 +49,12 @@ class DictionaryPreferences(
     /** Floating screen-lookup OCR capture button background color as ARGB int; 0 = theme primary. */
     fun ocrButtonColor() = preferenceStore.getInt("pref_ocr_button_color", 0)
 
+    /** Whether Screen OCR keeps recent results in memory for the history popup. */
+    fun ocrHistoryEnabled() = preferenceStore.getBoolean("pref_ocr_history_enabled", false)
+
+    /** Maximum number of Screen OCR history entries kept in memory. */
+    fun ocrHistoryLimit() = preferenceStore.getInt("pref_ocr_history_limit", SCREEN_OCR_HISTORY_DEFAULT_LIMIT)
+
     /** "cloud" (default) or "local" */
     fun ocrEngine() = preferenceStore.getString("pref_ocr_engine", "cloud")
 
@@ -69,6 +73,7 @@ class DictionaryPreferences(
 
     fun groupTerms() = preferenceStore.getBoolean("pref_dict_group_terms", true)
     fun compactGlossary() = preferenceStore.getBoolean("pref_dict_compact_glossary", false)
+    fun compactTags() = preferenceStore.getBoolean("pref_dict_compact_tags", false)
     fun showPitchDiagram() = preferenceStore.getBoolean("pref_dict_show_pitch_diagram", true)
     fun showPitchNumber() = preferenceStore.getBoolean("pref_dict_show_pitch_number", true)
     fun showPitchText() = preferenceStore.getBoolean("pref_dict_show_pitch_text", true)
@@ -131,14 +136,8 @@ class DictionaryPreferences(
         val stored = if (eu.kanade.tachiyomi.BuildConfig.NATIVE_RENDERER_DIAGNOSTICS) {
             preferenceStore.getString("pref_dictionary_renderer_native_diagnostics", RENDERER_COMPOSE)
         } else preferenceStore.getString("pref_dictionary_renderer", RENDERER_WEBVIEW)
-        if (stored.get() == "plain_text") stored.set(if (supportsNativeRenderer) RENDERER_COMPOSE else RENDERER_WEBVIEW)
-        if (supportsNativeRenderer) stored else object : Preference<String> by stored {
-            override fun get() = RENDERER_WEBVIEW
-            override fun defaultValue() = RENDERER_WEBVIEW
-            override fun set(value: String) = stored.set(RENDERER_WEBVIEW)
-            override fun changes() = stored.changes().map { RENDERER_WEBVIEW }
-            override fun stateIn(scope: CoroutineScope) = changes().stateIn(scope, SharingStarted.Eagerly, get())
-        }
+        if (stored.get() == "plain_text") stored.set(RENDERER_COMPOSE)
+        stored
     }
 
     fun renderer(): Preference<String> = rendererPreference
@@ -345,7 +344,6 @@ class DictionaryPreferences(
         const val SCROLL_INSTANT = "instant"
 
         const val RENDERER_WEBVIEW = "webview"
-        val supportsNativeRenderer: Boolean get() = Build.VERSION.SDK_INT >= 30
         const val RENDERER_COMPOSE = "compose"
     }
 

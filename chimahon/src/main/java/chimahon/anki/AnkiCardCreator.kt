@@ -1,6 +1,10 @@
 package chimahon.anki
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import java.io.ByteArrayOutputStream
 import chimahon.Cloze
 import chimahon.DictionaryRepository
 import chimahon.HoshiDicts
@@ -11,7 +15,10 @@ import chimahon.MediaInfo
 import chimahon.PitchEntry
 import chimahon.audio.WordAudioResult
 import chimahon.audio.WordAudioService
+import chimahon.dictionary.findDictionaryFolder
+import chimahon.dictionary.readDictionaryIndex
 import eu.kanade.tachiyomi.network.NetworkHelper
+import java.io.File
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,6 +70,8 @@ object Marker {
     const val GLOSSARY_FIRST = "glossary-first"
     const val GLOSSARY_FIRST_NO_DICT = "glossary-first-no-dictionary"
     const val GLOSSARY_FIRST_BRIEF = "glossary-first-brief"
+    const val MONOLINGUAL_DEFINITION = "monolingual-definition"
+    const val BILINGUAL_DEFINITION = "bilingual-definition"
     const val SENTENCE = "sentence"
     const val SENTENCE_BOLD = "sentence-bold"
     const val CLOZE_PREFIX = "cloze-prefix"
@@ -84,6 +93,7 @@ object Marker {
     const val PITCH_ACCENT_POSITIONS = "pitch-accent-positions"
     const val PITCH_ACCENT_CATEGORIES = "pitch-accent-categories"
     const val SCREENSHOT = "screenshot"
+    const val COVER = "cover"
     const val SEARCH_QUERY = "search-query"
     const val URL = "url"
     const val CHAPTER = "chapter"
@@ -107,7 +117,7 @@ object Marker {
 
     val ALL: List<String> = listOf(
         // Core/Common
-        EXPRESSION, READING, GLOSSARY, SENTENCE, SCREENSHOT, WORD_AUDIO, AUDIO,
+        EXPRESSION, READING, GLOSSARY, SENTENCE, SCREENSHOT, COVER, WORD_AUDIO, AUDIO,
         SELECTED_GLOSSARY, SELECTED_GLOSSARY_NO_FALLBACK, SINGLE_GLOSSARY,
 
         // Furigana
@@ -116,6 +126,7 @@ object Marker {
         // Glossary variants
         GLOSSARY_BRIEF, GLOSSARY_PLAIN, GLOSSARY_PLAIN_NO_DICT, GLOSSARY_NO_DICT,
         GLOSSARY_FIRST, GLOSSARY_FIRST_NO_DICT, GLOSSARY_FIRST_BRIEF,
+        MONOLINGUAL_DEFINITION, BILINGUAL_DEFINITION,
 
         // Sentence/Cloze
         SENTENCE_BOLD, CLOZE_PREFIX, CLOZE_BODY, CLOZE_BODY_KANA, CLOZE_SUFFIX,
@@ -147,6 +158,8 @@ object Marker {
         READING to listOf("reading", "expression-reading", "term-reading", "word-reading"),
         FURIGANA to listOf("furigana", "expression-furigana", "term-furigana", "word-furigana"),
         GLOSSARY to listOf("glossary", "definition", "meaning"),
+        MONOLINGUAL_DEFINITION to listOf("monolingual-definition", "monolingualdefinition", "monolingual"),
+        BILINGUAL_DEFINITION to listOf("bilingual-definition", "bilingualdefinition", "bilingual"),
         WORD_AUDIO to listOf("audio", "sound", "word-audio", "term-audio", "expression-audio", "wordaudio"),
         DICTIONARY to listOf("dictionary", "dict"),
         PITCH_ACCENTS to listOf("pitch-accents", "pitch", "pitch-accent", "pitchaccent", "pitchaccents", "accent", "pitch-pattern"),
@@ -167,6 +180,7 @@ object Marker {
         MEDIA_NAME to listOf("media-name", "medianame", "book", "manga", "series", "title", "miscinfo", "document-title", "documenttitle"),
         SEARCH_QUERY to listOf("search-query", "query"),
         SCREENSHOT to listOf("screenshot"),
+        COVER to listOf("cover", "book-cover", "bookcover"),
         TAGS to listOf("tags", "tag"),
         PART_OF_SPEECH to listOf("part-of-speech", "pos", "part"),
         CONJUGATION to listOf("conjugation", "inflection"),
@@ -217,6 +231,7 @@ object AnkiCardCreator {
 
     private const val TAG = "AnkiCardCreator"
     private const val SCREENSHOT_MEDIA_PLACEHOLDER = "chimahon_screenshot_pending.webp"
+    private const val COVER_MEDIA_PLACEHOLDER = "chimahon_cover_pending.webp"
     private const val WORD_AUDIO_MEDIA_PLACEHOLDER = "chimahon_word_audio_pending.mp3"
     private const val SENTENCE_AUDIO_MEDIA_PLACEHOLDER = "chimahon_sentence_audio_pending.m4a"
     private val duplicateGate = AnkiDuplicateGate()
@@ -276,6 +291,7 @@ object AnkiCardCreator {
         offset: Int = -1,
         media: MediaInfo? = null,
         screenshotBytes: ByteArray? = null,
+        coverBytes: ByteArray? = null,
         sentenceAudioBytes: ByteArray? = null,
         sentenceAudioExtension: String = "m4a",
         glossaryIndex: Int? = null,
@@ -289,6 +305,8 @@ object AnkiCardCreator {
         profileId: String = "",
         titleId: String? = null,
         mediaRequest: AnkiMediaRequest? = null,
+        dictionaryOrder: List<String> = emptyList(),
+        dictionaryCategories: Map<String, DictionaryCategory> = emptyMap(),
     ): AnkiResult {
         android.util.Log.d(TAG, "addToAnki: deck=$deck, model=$model, forceOpen=$forceOpen, glossaryIndex=$glossaryIndex")
 
@@ -333,6 +351,7 @@ object AnkiCardCreator {
             }
             val hasSentenceAudioMarker = fieldMap.values.any { it.contains("{${Marker.SENTENCE_AUDIO}}") }
             val hasScreenshotMarker = fieldMap.values.any { it.contains("{${Marker.SCREENSHOT}}") }
+            val hasCoverMarker = fieldMap.values.any { it.contains("{${Marker.COVER}}") }
             val lockKey = "${dupScope.lowercase()}|${if (dupScope == "deck") effectiveDeck else ""}|${result.term.expression}"
             suspend fun duplicateDecision(): AnkiDuplicateDecision {
                 if (!dupCheck && !forceOpen) return AnkiDuplicateDecision.Insert
@@ -372,6 +391,16 @@ object AnkiCardCreator {
                 else -> null
             }
             val exportMedia = ExportMediaContext()
+            val exportOptions = withContext(Dispatchers.IO) {
+                val names = (dictionaryOrder + dictionaryCategories.keys).distinct()
+                val sourceTitleByDirName = resolveSourceTitles(context, names)
+                DictionaryExportOptions.create(
+                    glossaries = result.term.glossaries,
+                    dictionaryOrder = dictionaryOrder,
+                    dictionaryCategories = dictionaryCategories,
+                    sourceTitleByDirName = sourceTitleByDirName,
+                )
+            }
             val fieldsWithPlaceholders = withContext(Dispatchers.Default) {
                 buildFields(
                     result,
@@ -386,6 +415,8 @@ object AnkiCardCreator {
                     glossaryIndex,
                     styles,
                     exportMedia,
+                    exportOptions,
+                    coverFilename = COVER_MEDIA_PLACEHOLDER.takeIf { hasCoverMarker },
                 )
             }
             val tagsWithPlaceholders = withContext(Dispatchers.Default) {
@@ -404,13 +435,17 @@ object AnkiCardCreator {
                             selectedDict,
                             popupSelection,
                             glossaryIndex,
-                            styles, exportMedia,
+                            styles,
+                            exportMedia,
+                            exportOptions,
+                            coverFilename = COVER_MEDIA_PLACEHOLDER.takeIf { hasCoverMarker },
                         )
                     }
             }
             val preparedMedia = PreparedAnkiCardMedia(
                 screenshot = screenshotBytes
                     ?.let { PreparedAnkiMediaPayload(generateScreenshotFilename(it), it) },
+                cover = if (hasCoverMarker && coverBytes != null) prepareCoverPayload(coverBytes) else null,
                 wordAudio = if (hasWordAudioMarker) prepareWordAudioPayload(result) else null,
                 dictionaryMedia = prepareDictionaryMedia(exportMedia),
                 sentenceAudio = sentenceAudioPreparation,
@@ -424,6 +459,7 @@ object AnkiCardCreator {
                     prepared = preparedMedia,
                     storeBytes = bridge::storeMedia,
                     storeSentenceAudio = bridge::storeMedia,
+                    storeCover = bridge::storeDeduplicatedMedia,
                 )
                 val fields = resolveMediaPlaceholders(
                     resolveDictionaryMediaPlaceholders(fieldsWithPlaceholders, committedMedia.dictionaryReplacementByPlaceholder),
@@ -597,6 +633,135 @@ object AnkiCardCreator {
 
     private val MARKER_PATTERN = Regex("""\{([\w\W]+?)\}""")
 
+    internal class DictionaryExportOptions private constructor(
+        val orderedGlossaries: Array<GlossaryEntry>,
+        private val nonExcludedGlossaries: Array<GlossaryEntry>,
+        private val categoriesByName: Map<String, DictionaryCategory>,
+        private val categoriesByNormalizedName: Map<String, DictionaryCategory>,
+    ) {
+        fun categoryFor(dictName: String): DictionaryCategory {
+            if (dictName.isBlank()) return DictionaryCategory.NONE
+            categoriesByName[dictName]?.let { return it }
+            return categoriesByNormalizedName[normalizeDictionaryName(dictName)] ?: DictionaryCategory.NONE
+        }
+
+        fun glossariesForGeneral(glossaryIndex: Int?, selectedDict: String?): Array<GlossaryEntry> {
+            if (orderedGlossaries.isEmpty()) return emptyArray()
+            if (glossaryIndex != null && glossaryIndex >= 0) {
+                val entry = orderedGlossaries.getOrNull(glossaryIndex)
+                return if (entry != null) arrayOf(entry) else emptyArray()
+            }
+            val selected = selectedDict?.takeIf { it.isNotBlank() }
+            return if (selected != null) {
+                orderedGlossaries.filter { it.dictName.contains(selected, ignoreCase = true) }.toTypedArray()
+            } else {
+                nonExcludedGlossaries
+            }
+        }
+
+        fun glossariesForFirst(glossaryIndex: Int?): Array<GlossaryEntry> {
+            if (orderedGlossaries.isEmpty()) return emptyArray()
+            if (glossaryIndex != null && glossaryIndex >= 0) {
+                val entry = orderedGlossaries.getOrNull(glossaryIndex)
+                return if (entry != null) arrayOf(entry) else emptyArray()
+            }
+            return nonExcludedGlossaries
+        }
+
+        fun glossariesForCategory(category: DictionaryCategory): Array<GlossaryEntry> =
+            orderedGlossaries.filter { categoryFor(it.dictName) == category }.toTypedArray()
+
+        fun firstNonExcludedDictionaryName(): String? =
+            nonExcludedGlossaries.firstOrNull()?.dictName
+
+        companion object {
+            private val REVISION_SUFFIX_REGEX = Regex("""\s*\[[^]]+]\s*$""")
+
+            private fun normalizeDictionaryName(name: String): String =
+                name.trim().replace(REVISION_SUFFIX_REGEX, "")
+
+            fun create(
+                glossaries: Array<GlossaryEntry>,
+                dictionaryOrder: List<String> = emptyList(),
+                dictionaryCategories: Map<String, DictionaryCategory> = emptyMap(),
+                sourceTitleByDirName: Map<String, String> = emptyMap(),
+            ): DictionaryExportOptions {
+                val categoriesByName = linkedMapOf<String, DictionaryCategory>()
+                val categoriesByNormalizedName = linkedMapOf<String, DictionaryCategory>()
+                for ((dirName, category) in dictionaryCategories) {
+                    val sourceTitle = sourceTitleByDirName[dirName]?.takeIf { it.isNotBlank() }
+                    categoriesByName[dirName] = category
+                    categoriesByNormalizedName.putIfAbsent(normalizeDictionaryName(dirName), category)
+                    if (sourceTitle != null) {
+                        categoriesByName[sourceTitle] = category
+                        categoriesByNormalizedName[normalizeDictionaryName(sourceTitle)] = category
+                    }
+                }
+
+                val orderedGlossaries = if (dictionaryOrder.isEmpty() || glossaries.size <= 1) {
+                    glossaries
+                } else {
+                    val priorityByName = linkedMapOf<String, Int>()
+                    val priorityByNormalizedName = linkedMapOf<String, Int>()
+                    dictionaryOrder.forEachIndexed { index, dirName ->
+                        val sourceTitle = sourceTitleByDirName[dirName]?.takeIf { it.isNotBlank() }
+                        priorityByName.putIfAbsent(dirName, index)
+                        priorityByNormalizedName.putIfAbsent(normalizeDictionaryName(dirName), index)
+                        if (sourceTitle != null) {
+                            priorityByName.putIfAbsent(sourceTitle, index)
+                            priorityByNormalizedName.putIfAbsent(normalizeDictionaryName(sourceTitle), index)
+                        }
+                    }
+                    glossaries.withIndex()
+                        .sortedWith(
+                            compareBy<IndexedValue<GlossaryEntry>> { indexed ->
+                                val dictName = indexed.value.dictName
+                                priorityByName[dictName]
+                                    ?: priorityByNormalizedName[normalizeDictionaryName(dictName)]
+                                    ?: Int.MAX_VALUE
+                            }.thenBy { it.index },
+                        )
+                        .map { it.value }
+                        .toTypedArray()
+                }
+
+                val nonExcluded = if (categoriesByName.isEmpty()) {
+                    orderedGlossaries
+                } else {
+                    orderedGlossaries.filter { entry ->
+                        val category = categoriesByName[entry.dictName]
+                            ?: categoriesByNormalizedName[normalizeDictionaryName(entry.dictName)]
+                            ?: DictionaryCategory.NONE
+                        category != DictionaryCategory.EXCLUDE
+                    }.toTypedArray()
+                }
+
+                return DictionaryExportOptions(
+                    orderedGlossaries = orderedGlossaries,
+                    nonExcludedGlossaries = nonExcluded,
+                    categoriesByName = categoriesByName,
+                    categoriesByNormalizedName = categoriesByNormalizedName,
+                )
+            }
+        }
+    }
+
+    private fun resolveSourceTitles(context: Context, names: Collection<String>): Map<String, String> {
+        if (names.isEmpty()) return emptyMap()
+        val dictionariesDir = context.getExternalFilesDir(null)?.let { File(it, "dictionaries") }
+            ?: return emptyMap()
+        if (!dictionariesDir.isDirectory) return emptyMap()
+        return buildMap {
+            for (dirName in names.distinct()) {
+                val title = findDictionaryFolder(dictionariesDir, dirName)
+                    ?.let(::readDictionaryIndex)
+                    ?.title
+                    ?.takeIf { it.isNotBlank() }
+                if (title != null) put(dirName, title)
+            }
+        }
+    }
+
     private fun buildFields(
         result: LookupResult,
         fieldMap: Map<String, String>,
@@ -610,8 +775,58 @@ object AnkiCardCreator {
         glossaryIndex: Int? = null,
         styles: List<DictionaryStyle> = emptyList(),
         exportMedia: ExportMediaContext? = null,
+        exportOptions: DictionaryExportOptions = DictionaryExportOptions.create(result.term.glossaries),
+        coverFilename: String? = null,
     ): Map<String, String> = fieldMap.mapValues { (_, template) ->
-        formatField(template, result, cloze, media, screenshotFilename, wordAudioFilename, sentenceAudioFilename, selectedDict, popupSelection, glossaryIndex, styles, exportMedia)
+        formatField(
+            template,
+            result,
+            cloze,
+            media,
+            screenshotFilename,
+            wordAudioFilename,
+            sentenceAudioFilename,
+            selectedDict,
+            popupSelection,
+            glossaryIndex,
+            styles,
+            exportMedia,
+            exportOptions,
+            coverFilename,
+        )
+    }
+
+    internal fun renderTemplateForTests(
+        template: String,
+        result: LookupResult,
+        selectedDict: String? = null,
+        glossaryIndex: Int? = null,
+        styles: List<DictionaryStyle> = emptyList(),
+        dictionaryOrder: List<String> = emptyList(),
+        dictionaryCategories: Map<String, DictionaryCategory> = emptyMap(),
+        sourceTitleByDirName: Map<String, String> = emptyMap(),
+    ): String {
+        val exportOptions = DictionaryExportOptions.create(
+            glossaries = result.term.glossaries,
+            dictionaryOrder = dictionaryOrder,
+            dictionaryCategories = dictionaryCategories,
+            sourceTitleByDirName = sourceTitleByDirName,
+        )
+        return formatField(
+            template = template,
+            result = result,
+            cloze = null,
+            media = null,
+            screenshotFilename = null,
+            wordAudioFilename = null,
+            sentenceAudioFilename = null,
+            selectedDict = selectedDict,
+            popupSelection = null,
+            glossaryIndex = glossaryIndex,
+            styles = styles,
+            exportMedia = null,
+            exportOptions = exportOptions,
+        )
     }
 
     private fun formatField(
@@ -627,6 +842,8 @@ object AnkiCardCreator {
         glossaryIndex: Int?,
         styles: List<DictionaryStyle>,
         exportMedia: ExportMediaContext?,
+        exportOptions: DictionaryExportOptions,
+        coverFilename: String? = null,
     ): String {
         if (template.isBlank()) return ""
         return MARKER_PATTERN.replace(template) { match ->
@@ -643,6 +860,8 @@ object AnkiCardCreator {
                 glossaryIndex = glossaryIndex,
                 styles = styles,
                 exportMedia = exportMedia,
+                exportOptions = exportOptions,
+                coverFilename = coverFilename,
             )
         }
     }
@@ -710,6 +929,7 @@ object AnkiCardCreator {
     ): String =
         value
             .resolveImagePlaceholder(SCREENSHOT_MEDIA_PLACEHOLDER, media.screenshotFilename)
+            .resolveImagePlaceholder(COVER_MEDIA_PLACEHOLDER, media.coverFilename)
             .resolveSoundPlaceholder(WORD_AUDIO_MEDIA_PLACEHOLDER, media.wordAudioFilename)
             .resolveSoundPlaceholder(SENTENCE_AUDIO_MEDIA_PLACEHOLDER, media.sentenceAudio.filename)
 
@@ -739,6 +959,46 @@ object AnkiCardCreator {
             System.currentTimeMillis().toString()
         }
         return "chimahon_dict_$hash.$extension"
+    }
+
+    private fun prepareCoverPayload(rawBytes: ByteArray): PreparedAnkiMediaPayload {
+        val encoded = try {
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            if (decoded != null) {
+                val maxDim = maxOf(decoded.width, decoded.height)
+                val scaled = if (maxDim > 400) {
+                    val scale = 400f / maxDim
+                    val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+                    val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                        if (it !== decoded) decoded.recycle()
+                    }
+                } else {
+                    decoded
+                }
+                val out = ByteArrayOutputStream()
+                val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                scaled.compress(format, 80, out)
+                scaled.recycle()
+                out.toByteArray().takeIf { it.isNotEmpty() } ?: rawBytes
+            } else {
+                rawBytes
+            }
+        } catch (_: Exception) {
+            rawBytes
+        }
+        val hash = try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(encoded)
+            digest.joinToString("") { "%02x".format(it) }.take(12)
+        } catch (_: Exception) {
+            System.currentTimeMillis().toString()
+        }
+        return PreparedAnkiMediaPayload("chimahon_cover_$hash.webp", encoded)
     }
 
     // =============================================================================
@@ -813,6 +1073,8 @@ object AnkiCardCreator {
         glossaryIndex: Int? = null,
         styles: List<DictionaryStyle> = emptyList(),
         exportMedia: ExportMediaContext? = null,
+        exportOptions: DictionaryExportOptions = DictionaryExportOptions.create(result.term.glossaries),
+        coverFilename: String? = null,
     ): String = when (marker) {
         Marker.EXPRESSION -> escapeHtml(result.term.expression)
         Marker.READING -> escapeHtml(result.term.reading)
@@ -820,7 +1082,7 @@ object AnkiCardCreator {
         Marker.FURIGANA_PLAIN -> buildFuriganaPlain(result.term.expression, result.term.reading)
         Marker.AUDIO -> wordAudioFilename?.let { "[sound:$it]" } ?: ""
         Marker.GLOSSARY -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex, selectedDict),
+            exportOptions.glossariesForGeneral(glossaryIndex, selectedDict),
             brief = false,
             noDictTag = false,
             firstOnly = false,
@@ -828,7 +1090,7 @@ object AnkiCardCreator {
             exportMedia = exportMedia,
         )
         Marker.GLOSSARY_BRIEF -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex, selectedDict),
+            exportOptions.glossariesForGeneral(glossaryIndex, selectedDict),
             brief = true,
             noDictTag = false,
             firstOnly = false,
@@ -836,7 +1098,7 @@ object AnkiCardCreator {
             exportMedia = exportMedia,
         )
         Marker.GLOSSARY_NO_DICT -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex, selectedDict),
+            exportOptions.glossariesForGeneral(glossaryIndex, selectedDict),
             brief = false,
             noDictTag = true,
             firstOnly = false,
@@ -844,7 +1106,7 @@ object AnkiCardCreator {
             exportMedia = exportMedia,
         )
         Marker.GLOSSARY_FIRST -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex),
+            exportOptions.glossariesForFirst(glossaryIndex),
             brief = false,
             noDictTag = false,
             firstOnly = true,
@@ -852,7 +1114,7 @@ object AnkiCardCreator {
             exportMedia = exportMedia,
         )
         Marker.GLOSSARY_FIRST_NO_DICT -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex),
+            exportOptions.glossariesForFirst(glossaryIndex),
             brief = false,
             noDictTag = true,
             firstOnly = true,
@@ -860,19 +1122,31 @@ object AnkiCardCreator {
             exportMedia = exportMedia,
         )
         Marker.GLOSSARY_FIRST_BRIEF -> buildGlossary(
-            selectGlossaries(result.term.glossaries, glossaryIndex),
+            exportOptions.glossariesForFirst(glossaryIndex),
             brief = true,
             noDictTag = false,
             firstOnly = true,
             styles = styles,
             exportMedia = exportMedia,
         )
+        Marker.MONOLINGUAL_DEFINITION -> buildCategoryGlossary(
+            exportOptions = exportOptions,
+            category = DictionaryCategory.MONOLINGUAL,
+            styles = styles,
+            exportMedia = exportMedia,
+        )
+        Marker.BILINGUAL_DEFINITION -> buildCategoryGlossary(
+            exportOptions = exportOptions,
+            category = DictionaryCategory.BILINGUAL,
+            styles = styles,
+            exportMedia = exportMedia,
+        )
         Marker.GLOSSARY_PLAIN -> buildGlossaryPlain(
-            selectGlossaries(result.term.glossaries, glossaryIndex, selectedDict),
+            exportOptions.glossariesForGeneral(glossaryIndex, selectedDict),
             noDictTag = false,
         )
         Marker.GLOSSARY_PLAIN_NO_DICT -> buildGlossaryPlain(
-            selectGlossaries(result.term.glossaries, glossaryIndex, selectedDict),
+            exportOptions.glossariesForGeneral(glossaryIndex, selectedDict),
             noDictTag = true,
         )
         Marker.SENTENCE -> cloze?.let { escapeHtml(it.sentence) } ?: ""
@@ -902,8 +1176,8 @@ object AnkiCardCreator {
         Marker.TAGS -> buildTags(result)
         Marker.PART_OF_SPEECH -> buildPartOfSpeech(result)
         Marker.CONJUGATION -> buildConjugation(result)
-        Marker.DICTIONARY -> result.term.glossaries.firstOrNull()?.let { escapeHtml(it.dictName) } ?: ""
-        Marker.DICTIONARY_ALIAS -> result.term.glossaries.firstOrNull()?.let { escapeHtml(it.dictName) } ?: ""
+        Marker.DICTIONARY -> exportOptions.firstNonExcludedDictionaryName()?.let { escapeHtml(it) } ?: ""
+        Marker.DICTIONARY_ALIAS -> exportOptions.firstNonExcludedDictionaryName()?.let { escapeHtml(it) } ?: ""
         Marker.FREQUENCIES -> buildFrequenciesList(result)
         Marker.FREQUENCY_LOWEST -> selectLowestFrequencyValue(result) ?: ""
         Marker.FREQUENCY_HARMONIC_RANK -> buildFrequencyHarmonicRank(result)
@@ -917,6 +1191,7 @@ object AnkiCardCreator {
         Marker.MORAE -> buildMorae(result.term.reading)
         Marker.PITCH_ACCENT_GRAPHS, Marker.PITCH_ACCENT_GRAPHS_JJ -> buildPitchAccentGraphs(result.term.reading, result.term.pitches)
         Marker.SCREENSHOT -> screenshotFilename?.let { "<img src=\"$it\">" } ?: ""
+        Marker.COVER -> coverFilename?.let { "<img src=\"$it\">" } ?: ""
         Marker.SEARCH_QUERY -> escapeHtml(result.term.expression)
         Marker.URL -> ""
         Marker.MEDIA_NAME -> media?.mangaTitle?.let { escapeHtml(it) } ?: ""
@@ -937,7 +1212,7 @@ object AnkiCardCreator {
             val selected = selectedDict?.takeIf { it.isNotBlank() }
             if (selected != null) {
                 buildGlossary(
-                    result.term.glossaries,
+                    exportOptions.orderedGlossaries,
                     brief = false,
                     noDictTag = false,
                     firstOnly = false,
@@ -946,14 +1221,21 @@ object AnkiCardCreator {
                     exportMedia = exportMedia,
                 )
             } else {
-                renderMarker(Marker.GLOSSARY_FIRST, result, glossaryIndex = glossaryIndex, styles = styles, exportMedia = exportMedia)
+                renderMarker(
+                    Marker.GLOSSARY_FIRST,
+                    result,
+                    glossaryIndex = glossaryIndex,
+                    styles = styles,
+                    exportMedia = exportMedia,
+                    exportOptions = exportOptions,
+                )
             }
         }
         Marker.SELECTED_GLOSSARY_NO_FALLBACK -> {
             val selected = selectedDict?.takeIf { it.isNotBlank() }
             if (selected != null) {
                 buildGlossary(
-                    result.term.glossaries,
+                    exportOptions.orderedGlossaries,
                     brief = false,
                     noDictTag = false,
                     firstOnly = false,
@@ -965,7 +1247,7 @@ object AnkiCardCreator {
                 ""
             }
         }
-        else -> parseDynamicMarker(marker, result, styles, exportMedia)
+        else -> parseDynamicMarker(marker, result, styles, exportMedia, exportOptions)
     }
 
     // =============================================================================
@@ -977,15 +1259,16 @@ object AnkiCardCreator {
         result: LookupResult,
         styles: List<DictionaryStyle>,
         exportMedia: ExportMediaContext?,
+        exportOptions: DictionaryExportOptions,
     ): String {
-        return parseSingleGlossaryMarker(marker, result, styles, exportMedia)
+        return parseSingleGlossaryMarker(marker, exportOptions.orderedGlossaries, styles, exportMedia)
             ?: parseSingleFrequencyMarker(marker, result)
             ?: ""
     }
 
     private fun parseSingleGlossaryMarker(
         marker: String,
-        result: LookupResult,
+        glossaries: Array<GlossaryEntry>,
         styles: List<DictionaryStyle>,
         exportMedia: ExportMediaContext?,
     ): String? {
@@ -1032,16 +1315,16 @@ object AnkiCardCreator {
 
         if (hasPlain) {
             val filtered = if (dictionaryFilter == null) {
-                result.term.glossaries
+                glossaries
             } else {
-                result.term.glossaries.filter { it.dictName.contains(dictionaryFilter, ignoreCase = true) }.toTypedArray()
+                glossaries.filter { it.dictName.contains(dictionaryFilter, ignoreCase = true) }.toTypedArray()
             }
             val entries = if (hasFirst) firstDictionaryGlossaries(filtered) else filtered
             return buildGlossaryPlain(entries, noDictTag = noDictTag)
         }
 
         return buildGlossary(
-            result.term.glossaries,
+            glossaries,
             brief = hasBrief,
             noDictTag = noDictTag,
             firstOnly = hasFirst,
@@ -1085,13 +1368,96 @@ object AnkiCardCreator {
     fun buildFuriganaPlain(expression: String, reading: String): String {
         if (expression.isBlank()) return ""
         if (reading.isBlank() || expression == reading) return expression
-        val segments = distributeFurigana(expression, reading)
         return buildString {
-            for ((text, furigana) in segments) {
-                if (furigana.isNotEmpty()) append(text).append('[').append(furigana).append(']')
-                else append(text).append(' ')
+            appendFuriganaPlainSegments(this, distributeFurigana(expression, reading))
+        }
+    }
+
+    private fun appendFuriganaPlainSegments(
+        sb: StringBuilder,
+        segments: List<Pair<String, String>>,
+    ) {
+        for ((text, furigana) in segments) {
+            if (furigana.isNotEmpty()) {
+                if (sb.isNotEmpty() && !sb.last().isWhitespace() && sb.last() != ']') {
+                    sb.append(' ')
+                }
+                sb.append(text).append('[').append(furigana).append(']')
+            } else {
+                sb.append(text)
             }
         }
+    }
+
+    internal fun resolveSentenceFuriganaSegments(
+        matched: String,
+        expression: String,
+        reading: String,
+    ): List<Pair<String, String>> {
+        if (matched.isEmpty()) return emptyList()
+        if (matched.none(::isKanji) || reading.isBlank() || matched == reading) {
+            return listOf(matched to "")
+        }
+        if (matched == expression) {
+            return distributeFurigana(matched, reading)
+        }
+        if (expression == "来る" && reading == "くる" && matched.startsWith("来")) {
+            val tail = matched.substring(1)
+            val stemReading = when {
+                tail.startsWith("る") || tail.startsWith("れば") -> "く"
+                tail.startsWith("た") || tail.startsWith("て") ||
+                    tail.startsWith("ます") || tail.startsWith("まし") || tail.startsWith("ませ") -> "き"
+                tail.startsWith("な") || tail.startsWith("ず") || tail.startsWith("ぬ") ||
+                    tail.startsWith("い") || tail.startsWith("よう") ||
+                    tail.startsWith("られ") || tail.startsWith("させ") ||
+                    tail.startsWith("れ") || tail.startsWith("せ") -> "こ"
+                else -> null
+            }
+            if (stemReading != null && tail.none(::isKanji)) {
+                return buildList {
+                    add("来" to stemReading)
+                    if (tail.isNotEmpty()) add(tail to "")
+                }
+            }
+            return listOf(matched to "")
+        }
+        val dictSegments = distributeFurigana(expression, reading)
+        var pos = 0
+        val aligned = mutableListOf<Pair<String, String>>()
+        for ((segText, segReading) in dictSegments) {
+            if (segText.isNotEmpty() && matched.startsWith(segText, pos)) {
+                aligned += segText to if (segText.any(::isKanji)) segReading else ""
+                pos += segText.length
+            } else {
+                break
+            }
+        }
+        val tail = matched.substring(pos)
+        if (pos > 0 && tail.none(::isKanji)) {
+            if (tail.isNotEmpty()) aligned += tail to ""
+            return aligned
+        }
+        return listOf(matched to "")
+    }
+
+    private fun selectSentenceFuriganaMatch(suffix: String, results: List<LookupResult>): LookupResult? {
+        return results
+            .asSequence()
+            .filter { it.matched.isNotEmpty() && suffix.startsWith(it.matched) }
+            .maxWithOrNull(
+                compareBy<LookupResult>(
+                    { it.matched.length },
+                    { it.term.reading.isNotBlank() },
+                    { it.term.expression == it.matched },
+                    {
+                        !it.matched.any(::isKanji) || resolveSentenceFuriganaSegments(
+                            it.matched,
+                            it.term.expression,
+                            it.term.reading,
+                        ).any { seg -> seg.second.isNotEmpty() }
+                    },
+                ),
+            )
     }
 
     private data class FuriganaGroup(val isKanji: Boolean, val text: String, val normalized: String?)
@@ -1182,18 +1548,25 @@ object AnkiCardCreator {
     // Sentence Furigana
     // =============================================================================
 
-    private fun buildSentenceFuriganaHtml(sentence: String, session: Long): String {
+    private fun buildSentenceFuriganaHtml(sentence: String, session: Long): String =
+        buildSentenceFuriganaHtml(sentence) { suffix -> HoshiDicts.lookup(session, suffix, 20, 25).toList() }
+
+    internal fun buildSentenceFuriganaHtml(sentence: String, lookup: (String) -> List<LookupResult>): String {
         if (sentence.isEmpty()) return ""
         val sb = StringBuilder()
         var i = 0
         while (i < sentence.length) {
             val suffix = sentence.substring(i)
-            val results = HoshiDicts.lookup(session, suffix, 20, 25).toList()
-            val best = results
-                .filter { suffix.startsWith(it.matched) }
-                .maxByOrNull { it.matched.length }
+            val best = selectSentenceFuriganaMatch(suffix, lookup(suffix))
             if (best != null) {
-                sb.append(buildFuriganaHtml(best.matched, best.term.reading))
+                val segments = resolveSentenceFuriganaSegments(best.matched, best.term.expression, best.term.reading)
+                for ((text, furigana) in segments) {
+                    if (furigana.isNotEmpty()) {
+                        sb.append("<ruby>").append(escapeHtml(text)).append("<rt>").append(escapeHtml(furigana)).append("</rt></ruby>")
+                    } else {
+                        sb.append(escapeHtml(text))
+                    }
+                }
                 i += best.matched.length
             } else {
                 sb.append(escapeHtml(sentence[i].toString()))
@@ -1203,18 +1576,19 @@ object AnkiCardCreator {
         return sb.toString()
     }
 
-    private fun buildSentenceFuriganaPlain(sentence: String, session: Long): String {
+    private fun buildSentenceFuriganaPlain(sentence: String, session: Long): String =
+        buildSentenceFuriganaPlain(sentence) { suffix -> HoshiDicts.lookup(session, suffix, 20, 25).toList() }
+
+    internal fun buildSentenceFuriganaPlain(sentence: String, lookup: (String) -> List<LookupResult>): String {
         if (sentence.isEmpty()) return ""
         val sb = StringBuilder()
         var i = 0
         while (i < sentence.length) {
             val suffix = sentence.substring(i)
-            val results = HoshiDicts.lookup(session, suffix, 20, 25).toList()
-            val best = results
-                .filter { suffix.startsWith(it.matched) }
-                .maxByOrNull { it.matched.length }
+            val best = selectSentenceFuriganaMatch(suffix, lookup(suffix))
             if (best != null) {
-                sb.append(buildFuriganaPlain(best.matched, best.term.reading))
+                val segments = resolveSentenceFuriganaSegments(best.matched, best.term.expression, best.term.reading)
+                appendFuriganaPlainSegments(sb, segments)
                 i += best.matched.length
             } else {
                 sb.append(sentence[i])
@@ -1227,6 +1601,24 @@ object AnkiCardCreator {
     // =============================================================================
     // Glossary
     // =============================================================================
+
+    private fun buildCategoryGlossary(
+        exportOptions: DictionaryExportOptions,
+        category: DictionaryCategory,
+        styles: List<DictionaryStyle>,
+        exportMedia: ExportMediaContext?,
+    ): String {
+        val matching = exportOptions.glossariesForCategory(category)
+        if (matching.isEmpty()) return ""
+        return buildGlossary(
+            matching,
+            brief = false,
+            noDictTag = false,
+            firstOnly = true,
+            styles = styles,
+            exportMedia = exportMedia,
+        )
+    }
 
     private fun buildGlossary(
         glossaries: Array<GlossaryEntry>,
@@ -1270,24 +1662,6 @@ object AnkiCardCreator {
         return sb.toString()
     }
 
-    private fun selectGlossaries(
-        glossaries: Array<GlossaryEntry>,
-        glossaryIndex: Int?,
-        selectedDict: String? = null,
-    ): Array<GlossaryEntry> {
-        if (glossaries.isEmpty()) return emptyArray()
-        if (glossaryIndex != null && glossaryIndex >= 0) {
-            val entry = glossaries.getOrNull(glossaryIndex)
-            return if (entry != null) arrayOf(entry) else emptyArray()
-        }
-        val selected = selectedDict?.takeIf { it.isNotBlank() }
-        return if (selected != null) {
-            glossaries.filter { it.dictName.contains(selected, ignoreCase = true) }.toTypedArray()
-        } else {
-            glossaries
-        }
-    }
-
     // A dictionary can supply several senses for the same term (for example JMnedict names).
     private fun firstDictionaryGlossaries(entries: Array<GlossaryEntry>): Array<GlossaryEntry> =
         entries.firstOrNull()?.dictName?.let { dictionary -> entries.filter { it.dictName == dictionary }.toTypedArray() }
@@ -1311,11 +1685,21 @@ object AnkiCardCreator {
             .toList()
     }
 
-    private fun sanitizeDictionaryCss(css: String): String = css
-        .replace(Regex("(?is)<\\s*/?\\s*style[^>]*>"), "")
-        .replace(Regex("(?is)@import\\s+[^;]+;"), "")
-        .replace(Regex("(?is)url\\s*\\(\\s*javascript:[^)]+\\)"), "")
-        .trim()
+    private fun sanitizeDictionaryCss(css: String): String =
+        // Strip comments and collapse newlines in one quote-aware pass so AnkiDroid newline-to-<br> never breaks <style>.
+        Regex("""("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|/\*[\s\S]*?(?:\*/|$)|[\r\n]+""")
+            .replace(css) { match ->
+                val quoted = match.groupValues[1]
+                if (quoted.isNotEmpty()) {
+                    quoted.replace(Regex("""\\\r?\n"""), "").replace(Regex("""[\r\n]+"""), " ")
+                } else {
+                    " "
+                }
+            }
+            .replace(Regex("(?is)<\\s*/?\\s*style[^>]*>"), "")
+            .replace(Regex("(?is)@import\\s+[^;]+;"), "")
+            .replace(Regex("(?is)url\\s*\\(\\s*javascript:[^)]+\\)"), "")
+            .trim()
 
     private fun scopeDictionaryCss(
         css: String,
@@ -1358,16 +1742,16 @@ object AnkiCardCreator {
                     prelude.startsWith("@layer", ignoreCase = true) -> {
                     val scopedBody = scopeDictionaryCss(body, scopeSelector, parentSelectors)
                     if (scopedBody.isNotBlank()) {
-                        out.append(prelude).append(" {\n").append(scopedBody).append("\n}\n")
+                        out.append(prelude).append(" { ").append(scopedBody).append(" } ")
                     }
                 }
                 prelude.startsWith("@font-face", ignoreCase = true) ||
                     prelude.startsWith("@keyframes", ignoreCase = true) ||
                     prelude.startsWith("@-", ignoreCase = true) -> {
-                    out.append(prelude).append(" { ").append(body).append(" }\n")
+                    out.append(prelude).append(" { ").append(body).append(" } ")
                 }
                 prelude.startsWith("@", ignoreCase = true) -> {
-                    out.append(prelude).append(" { ").append(body).append(" }\n")
+                    out.append(prelude).append(" { ").append(body).append(" } ")
                 }
                 else -> {
                     val selectors = if (parentSelectors.isNotEmpty()) {
@@ -1384,12 +1768,12 @@ object AnkiCardCreator {
                             out.append(selectors.joinToString(", "))
                                 .append(" { ")
                                 .append(declarations)
-                                .append(" }\n")
+                                .append(" } ")
                         }
                         if (nestedRules.isNotBlank()) {
                             val scopedNestedRules = scopeDictionaryCss(nestedRules, scopeSelector, selectors)
                             if (scopedNestedRules.isNotBlank()) {
-                                out.append(scopedNestedRules).append("\n")
+                                out.append(scopedNestedRules).append(" ")
                             }
                         }
                     }
@@ -1513,13 +1897,13 @@ object AnkiCardCreator {
                     declarations.append(blockContent.substring(i))
                     break
                 }
-                nestedRules.append(blockContent.substring(i, closeBrace + 1)).append('\n')
+                nestedRules.append(blockContent.substring(i, closeBrace + 1)).append(' ')
                 i = closeBrace + 1
                 continue
             }
 
             if (nextSemi >= 0) {
-                declarations.append(blockContent.substring(i, nextSemi + 1)).append('\n')
+                declarations.append(blockContent.substring(i, nextSemi + 1)).append(' ')
                 i = nextSemi + 1
             } else {
                 declarations.append(blockContent.substring(i))
@@ -1604,13 +1988,13 @@ object AnkiCardCreator {
             else {
                 buildString {
                     if (!noDictTag && entry.dictName.isNotBlank()) {
-                        append("(${escapeHtml(entry.dictName)})<br>\n")
+                        append("(${escapeHtml(entry.dictName)})<br>")
                     }
-                    append(defs.joinToString("<br>\n"))
+                    append(defs.joinToString("<br>"))
                 }
             }
         }
-        return dictionaryBlocks.joinToString("<br>\n<br>\n")
+        return dictionaryBlocks.joinToString("<br><br>")
     }
 
     private val PLAIN_TEXT_BLOCK_TAGS = setOf(
@@ -2213,7 +2597,7 @@ object AnkiCardCreator {
     private fun buildFrequencyAverageRank(result: LookupResult): String {
         val numbers = collectFrequencyNumbers(result)
         if (numbers.isEmpty()) return "9999999"
-        return (numbers.sum() / numbers.size).toString()
+        return Math.floor(numbers.sum() / numbers.size).toInt().toString()
     }
 
     private fun collectFrequencyNumbers(result: LookupResult): List<Double> {

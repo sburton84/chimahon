@@ -8,6 +8,7 @@ import chimahon.dictionary.DictionaryCommitter
 import chimahon.dictionary.DictionaryType
 import chimahon.dictionary.probeDictionaryTypes
 import chimahon.dictionary.readDictionaryTypes
+import chimahon.dictionary.resolveDictionaryDeinflections
 import chimahon.dictionary.touchDictionariesDir
 import chimahon.dictionary.writeDictionaryTypes
 import chimahon.diagnostics.LookupProfiler
@@ -151,20 +152,34 @@ class DictionaryRepository(
             chimahon.dictionary.DeinflectorRegistry.get(effectiveLang)
         } }
 
+        val usedNativeLookup = effectiveLang == "ja" || genericDeinflector == null
+
         fun nativeLookup() = LookupProfiler.section(requestId, "jni.lookup") {
             if (requestId != 0L) HoshiDicts.lookupProfiled(activeSession, query, 20, 25, requestId).toList()
             else HoshiDicts.lookup(activeSession, query, 20, 25).toList()
         }
 
-        val results = if (effectiveLang == "ja") {
-            nativeLookup()
-        } else if (genericDeinflector != null) {
+        var dictionaryDeinflectionsApplied = false
+        val results = if (usedNativeLookup) {
+            val nativeRaw = nativeLookup()
+            val resolution = resolveDictionaryDeinflections(
+                rawResults = nativeRaw,
+                queryTerms = { candidate ->
+                    LookupProfiler.section(requestId, "jni.query") { HoshiDicts.query(activeSession, candidate) }
+                },
+                preProcess = null,
+                maxResults = 20,
+            )
+            dictionaryDeinflectionsApplied = resolution.modified
+            resolution.results
+        } else {
+            val deinflector = checkNotNull(genericDeinflector)
             val finalResults = mutableListOf<chimahon.LookupResult>()
             for (i in query.length downTo 1) {
                 val substring = query.substring(0, i)
                 val candidates = mutableMapOf<String, chimahon.dictionary.DeinflectionResult>()
-                for (preprocessed in genericDeinflector.preProcess(substring).distinct()) {
-                    for (deinflected in genericDeinflector.deinflect(preprocessed, effectiveLang)) {
+                for (preprocessed in deinflector.preProcess(substring).distinct()) {
+                    for (deinflected in deinflector.deinflect(preprocessed, effectiveLang)) {
                         if (deinflected.text !in candidates) {
                             candidates[deinflected.text] = deinflected
                         }
@@ -185,9 +200,19 @@ class DictionaryRepository(
                     finalResults.addAll(substringResults)
                 }
             }
-            finalResults.distinctBy { it.term.expression to it.term.reading }.take(20)
-        } else {
-            nativeLookup()
+            val resolution = resolveDictionaryDeinflections(
+                rawResults = finalResults,
+                queryTerms = { candidate ->
+                    LookupProfiler.section(requestId, "jni.query") { HoshiDicts.query(activeSession, candidate) }
+                },
+                preProcess = { deinflector.preProcess(it) },
+                maxResults = 20,
+            )
+            if (resolution.modified) {
+                resolution.results
+            } else {
+                finalResults.distinctBy { it.term.expression to it.term.reading }.take(20)
+            }
         }
 
         // Media loading is now deferred — don't block on I/O here
@@ -199,7 +224,7 @@ class DictionaryRepository(
             mediaDataUris = emptyMap(),  // Empty on critical path
             error = null,
             profilingId = requestId,
-            session = activeSession,
+            session = if (usedNativeLookup && !dictionaryDeinflectionsApplied) activeSession else 0L,
         )
         } }
     }
